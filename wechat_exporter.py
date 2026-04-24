@@ -48,7 +48,8 @@ configure_stdio()
 
 
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_WECHAT_ROOT = Path.home() / "Documents" / "xwechat_files"
+# DEFAULT_WECHAT_ROOT = Path.home() / "Documents" / "xwechat_files"
+DEFAULT_WECHAT_ROOT = Path(r"D:\xwechat_files")
 DEFAULT_DATA_DIR = BASE_DIR / "data"
 DEFAULT_DECRYPTED_ROOT = DEFAULT_DATA_DIR / "wechat_decrypted"
 DEFAULT_MANIFEST = DEFAULT_DATA_DIR / "wechat_manifest.json"
@@ -75,6 +76,17 @@ TYPE_LABELS = {
     49: "app_msg",
     50: "voip",
     10000: "system",
+}
+
+PLACEHOLDER_LABELS = {
+    3: "图片",
+    34: "语音",
+    42: "名片",
+    43: "视频",
+    47: "表情包",
+    48: "位置",
+    49: "链接/文件",
+    50: "语音通话",
 }
 
 
@@ -195,6 +207,7 @@ class MessageRecord:
     table_name: str
     local_id: int
     server_id: int
+    raw_local_type: int
     local_type: int
     local_type_label: str
     create_time: int
@@ -558,6 +571,12 @@ def choose_best_text(*values: object) -> str:
     return max(candidates, key=readability_score)
 
 
+def normalize_local_type(local_type: int) -> int:
+    if local_type < 0:
+        return local_type
+    return local_type & 0xFFFFFFFF
+
+
 def load_contacts(contact_db: Path) -> dict[str, ContactInfo]:
     contacts: dict[str, ContactInfo] = {}
     with connect(contact_db) as conn:
@@ -624,10 +643,6 @@ def resolve_self_identity(first_message_db: Path, account_dir: Path) -> tuple[st
     if guessed_from_dir.startswith("wxid_") and "_" in guessed_from_dir[len("wxid_") :]:
         guessed_from_dir = guessed_from_dir.rsplit("_", 1)[0]
     with connect(first_message_db) as conn:
-        preferred = conn.execute("SELECT rowid, user_name FROM Name2Id WHERE rowid = 1").fetchone()
-        if preferred and preferred["user_name"]:
-            return preferred["user_name"], int(preferred["rowid"])
-
         if guessed_from_dir:
             match = conn.execute(
                 "SELECT rowid, user_name FROM Name2Id WHERE user_name = ? LIMIT 1",
@@ -635,6 +650,10 @@ def resolve_self_identity(first_message_db: Path, account_dir: Path) -> tuple[st
             ).fetchone()
             if match:
                 return match["user_name"], int(match["rowid"])
+
+        preferred = conn.execute("SELECT rowid, user_name FROM Name2Id WHERE rowid = 1").fetchone()
+        if preferred and preferred["user_name"]:
+            return preferred["user_name"], int(preferred["rowid"])
 
         fallback = conn.execute(
             """
@@ -991,17 +1010,19 @@ def build_message_text(
     sender_username: str,
     chatroom: bool,
 ) -> str:
+    normalized_type = normalize_local_type(local_type)
     text = choose_best_text(message_content, compress_content)
     if chatroom:
         text = strip_group_prefix(text, sender_username)
 
-    if local_type == TEXT_TYPE:
-        return text or "[空文本]"
-    if local_type == SYSTEM_TYPE:
-        return text or "[系统消息]"
-    if text:
-        return text
-    return f"[{TYPE_LABELS.get(local_type, f'type_{local_type}')}]"
+    if normalized_type == TEXT_TYPE:
+        return text or "空文本"
+    if normalized_type == SYSTEM_TYPE:
+        return text or "系统消息"
+    placeholder = PLACEHOLDER_LABELS.get(normalized_type)
+    if placeholder:
+        return placeholder
+    return TYPE_LABELS.get(normalized_type, "other")
 
 
 def collect_messages(
@@ -1049,7 +1070,8 @@ def collect_messages(
                         continue
                     if end_ts is not None and create_time >= end_ts:
                         continue
-                    local_type = int(row["local_type"] or 0)
+                    raw_local_type = int(row["local_type"] or 0)
+                    local_type = normalize_local_type(raw_local_type)
                     if only_text and local_type != TEXT_TYPE:
                         continue
                     sender_rowid = int(row["real_sender_id"] or 0)
@@ -1076,6 +1098,7 @@ def collect_messages(
                             table_name=table_name,
                             local_id=int(row["local_id"]),
                             server_id=int(row["server_id"] or 0),
+                            raw_local_type=raw_local_type,
                             local_type=local_type,
                             local_type_label=TYPE_LABELS.get(local_type, "other"),
                             create_time=create_time,
@@ -1107,6 +1130,7 @@ def write_csv(path: Path, rows: Sequence[MessageRecord]) -> None:
         "sender_display_name",
         "sender_username",
         "is_self",
+        "raw_local_type",
         "local_type",
         "local_type_label",
         "message_text",
@@ -1125,6 +1149,7 @@ def write_csv(path: Path, rows: Sequence[MessageRecord]) -> None:
                     "sender_display_name": row.sender_display_name,
                     "sender_username": row.sender_username,
                     "is_self": row.is_self,
+                    "raw_local_type": row.raw_local_type,
                     "local_type": row.local_type,
                     "local_type_label": row.local_type_label,
                     "message_text": row.message_text,
@@ -1135,7 +1160,13 @@ def write_csv(path: Path, rows: Sequence[MessageRecord]) -> None:
             )
 
 
-def write_markdown(path: Path, rows: Sequence[MessageRecord], self_username: str) -> None:
+def write_markdown(
+    path: Path,
+    rows: Sequence[MessageRecord],
+    self_username: str,
+    filter_start: int | None = None,
+    filter_end: int | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     current_day = None
     with path.open("w", encoding="utf-8") as fh:
@@ -1145,8 +1176,17 @@ def write_markdown(path: Path, rows: Sequence[MessageRecord], self_username: str
             fh.write(f"# {first.conversation_display_name}\n\n")
             fh.write(f"- 会话用户名: `{first.conversation_username}`\n")
             fh.write(f"- 会话类型: {'群聊' if first.is_chatroom else '单聊'}\n")
+            if not first.is_chatroom:
+                fh.write(f"- 对方昵称: {first.conversation_display_name}\n")
+                fh.write("- 身份标记: `我` 表示你自己，其他名称表示对方\n")
             fh.write(f"- 消息总数: {len(rows)}\n")
-            fh.write(f"- 时间范围: {first.created_at} ~ {last.created_at}\n")
+            fh.write(f"- 导出消息时间范围: {first.created_at} ~ {last.created_at}\n")
+            fh.write(
+                f"- 导出筛选起始: {epoch_to_local_str(filter_start) if filter_start else '未限制'}\n"
+            )
+            fh.write(
+                f"- 导出筛选结束: {epoch_to_local_str(filter_end) if filter_end else '未限制'}\n"
+            )
             fh.write(f"- 本人用户名: `{self_username}`\n\n")
         else:
             fh.write("# Empty Conversation\n\n")
@@ -1158,7 +1198,12 @@ def write_markdown(path: Path, rows: Sequence[MessageRecord], self_username: str
             if day != current_day:
                 fh.write(f"\n## {day}\n\n")
                 current_day = day
-            sender = row.sender_display_name or row.sender_username or "未知发送者"
+            if row.is_self:
+                sender = "我"
+            elif row.is_chatroom:
+                sender = row.sender_display_name or row.sender_username or "未知发送者"
+            else:
+                sender = row.conversation_display_name or row.sender_display_name or row.sender_username or "对方"
             fh.write(f"**[{dt:%H:%M:%S}] {sender}**\n\n")
             fh.write(f"{row.message_text}\n\n")
 
@@ -1203,7 +1248,13 @@ def export_selected_conversations(
         csv_path = conversation_dir / "conversation.csv"
         meta_path = conversation_dir / "meta.json"
 
-        write_markdown(markdown_path, rows, self_username=self_username)
+        write_markdown(
+            markdown_path,
+            rows,
+            self_username=self_username,
+            filter_start=start_ts,
+            filter_end=end_ts,
+        )
         write_jsonl(jsonl_path, rows)
         write_csv(csv_path, rows)
 
